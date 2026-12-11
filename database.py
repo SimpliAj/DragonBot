@@ -33,15 +33,18 @@ logger = logging.getLogger(__name__)
 # commit) blocks every other writer, and sync callers on the event loop then
 # freeze the bot in busy-waits (2026-12-09: 4h storm). No legit transaction here
 # runs anywhere near LOCK_HOLD_LIMIT, so: log who opened it and close it.
+# LOCK_HOLD_LIMIT + poll must stay below DB_BUSY_TIMEOUT: then a waiter always
+# outlives the holder and never sees "database is locked".
 # Weak refs only -- tracking must never keep a connection alive.
-LOCK_HOLD_LIMIT = 15.0
-_tracked = {}  # id -> [weakref, opener stack, first seen in txn (monotonic) or None]
+LOCK_HOLD_LIMIT = 5.0
+OFF_LOOP_BUSY_MS = 30000  # worker threads may wait long; only the event loop must not
+_tracked = {}  # id -> [weakref, opener stack, first seen in txn (monotonic) or None, total_changes when last idle]
 _tracked_mu = threading.Lock()
 
 
 def _lock_guard():
     while True:
-        time.sleep(3)
+        time.sleep(0.5)
         now = time.monotonic()
         with _tracked_mu:
             items = list(_tracked.items())
@@ -59,12 +62,17 @@ def _lock_guard():
                 continue
             if not in_txn:
                 entry[2] = None
+                entry[3] = conn.total_changes
                 continue
             if entry[2] is None:
                 entry[2] = now
                 continue
             held = now - entry[2]
-            if held < LOCK_HOLD_LIMIT:
+            # Python BEGINs before the first write, so a writer still WAITING for the lock
+            # is in_transaction too. Only a txn that already changed rows holds the lock;
+            # anything still open past the longest busy wait holds it no matter what.
+            wrote = conn.total_changes > entry[3]
+            if held < LOCK_HOLD_LIMIT or (not wrote and held < OFF_LOOP_BUSY_MS / 1000 + 2):
                 continue
             # close, not rollback: the owner's next execute/commit then raises, so its
             # whole unit of work fails instead of committing a half-rolled-back txn
@@ -87,13 +95,19 @@ class _Conn(sqlite3.Connection):
 
 def get_db_connection(timeout: float = DB_TIMEOUT_SHORT):
     """Get a database connection with WAL mode and busy timeout."""
-    conn = sqlite3.connect(DB_PATH, timeout=timeout, check_same_thread=False, factory=_Conn)
+    try:
+        asyncio.get_running_loop()
+        busy_ms = DB_BUSY_TIMEOUT
+    except RuntimeError:  # not the event loop thread (asyncio.to_thread / adb)
+        busy_ms = max(DB_BUSY_TIMEOUT, OFF_LOOP_BUSY_MS)
+    busy_ms = max(busy_ms, int(timeout * 1000))
+    conn = sqlite3.connect(DB_PATH, timeout=busy_ms / 1000, check_same_thread=False, factory=_Conn)
     conn.execute('PRAGMA journal_mode=WAL')
     conn.execute('PRAGMA synchronous=NORMAL')
-    conn.execute(f'PRAGMA busy_timeout={DB_BUSY_TIMEOUT}')
+    conn.execute(f'PRAGMA busy_timeout={busy_ms}')
     stack = ''.join(traceback.format_stack(limit=6)[:-1])
     with _tracked_mu:
-        _tracked[id(conn)] = [weakref.ref(conn), stack, None]
+        _tracked[id(conn)] = [weakref.ref(conn), stack, None, 0]
     return conn
 
 
