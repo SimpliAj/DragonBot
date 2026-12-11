@@ -69,6 +69,7 @@ class DragonpassCog(commands.Cog):
         conn.close()
 
         quests_check = ast.literal_eval(quests_active) if quests_active else []
+        vote_just_completed = False
         for _q in quests_check:
             if _q.get('type') == 'vote_topgg' and not _q.get('completed'):
                 try:
@@ -84,10 +85,14 @@ class DragonpassCog(commands.Cog):
                         _sc.commit()
                         _sc.close()
                         quests_active = str(quests_check)
+                        vote_just_completed = True
                 except Exception:
                     pass
                 break
-        if len(quests_check) == 4 and all(q.get('completed') for q in quests_check) and level < 30:
+        # check_dragonpass_quests already levels up when a quest completes; only the vote
+        # fallback above completes one here. Re-leveling on every open gave repeat rewards
+        # and hit 'database is locked' for users sitting on 4/4 quests.
+        if vote_just_completed and len(quests_check) == 4 and all(q.get('completed') for q in quests_check) and level < 30:
             new_level = level + 1
             if new_level not in claimed_levels:
                 claimed_levels.append(new_level)

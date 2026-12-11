@@ -901,6 +901,9 @@ def _db_get_alpha_data(guild_id, user_id):
 class EventsCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        # app command errors go to tree.on_error, not to Cog listeners; without this
+        # every slash command that fails after defer() left users on "thinking..." forever
+        bot.tree.on_error = self.on_app_command_error
 
     @commands.Cog.listener()
     async def on_ready(self):
