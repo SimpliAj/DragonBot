@@ -1346,6 +1346,9 @@ class RitualDonateView(discord.ui.View):
                         if gid not in ritual_active:
                             await inter3.followup.send("❌ Ritual cancelled!", ephemeral=True)
                             return
+                        if ritual_active[gid].get('completing'):
+                            await inter3.followup.send("🔮 The ritual is already completing!", ephemeral=True)
+                            return
 
                         # Check user has dragons
                         conn = get_db_connection(120.0)
@@ -1375,23 +1378,35 @@ class RitualDonateView(discord.ui.View):
 
                         # Check if ritual complete
                         if ritual['donated'] >= ritual['required']:
+                            # two last pledges can both get here; only the first completes (no await between check and set)
+                            if ritual.get('completing'):
+                                await inter3.followup.send("🔮 The ritual is already completing!", ephemeral=True)
+                                return
+                            ritual['completing'] = True
                             # Ritual complete! Remove all dragons NOW and spawn boss
                             # Pledges aren't reserved, so a donor may have traded/sold them
                             # since. All-or-nothing: if anyone is short, nothing is taken.
-                            def _deduct(conn, donors=ritual['donors']):
+                            # snapshot: pledges arriving meanwhile must not change the dict the thread iterates
+                            snapshot = {u: list(d['dragons']) for u, d in ritual['donors'].items()}
+
+                            def _deduct(conn, donors=snapshot):
                                 short = set()
-                                for user_id, donor_info in donors.items():
-                                    for dragon_type, donation_amount in donor_info['dragons']:
+                                for user_id, pledges in donors.items():
+                                    for dragon_type, donation_amount in pledges:
                                         cur = conn.execute('UPDATE user_dragons SET count = count - ? WHERE guild_id = ? AND user_id = ? AND dragon_type = ? AND count >= ?',
                                                            (donation_amount, gid, user_id, dragon_type, donation_amount))
                                         if cur.rowcount == 0:
                                             short.add(user_id)
                                 if short:
                                     conn.rollback()
+                                else:
+                                    # same txn as the deduction: a crash after this can't restore a paid ritual
+                                    conn.execute('DELETE FROM ritual_state WHERE guild_id = ?', (gid,))
                                 return short
 
                             short = await database.adb_txn(_deduct)
                             if short:
+                                ritual['completing'] = False
                                 for uid in short:
                                     ritual['donated'] -= ritual['donors'].pop(uid)['amount']
                                     await save_ritual(gid, 'pledge_removed', uid)
@@ -1474,6 +1489,9 @@ class RitualDonateView(discord.ui.View):
             return
 
         ritual = ritual_active[gid]
+        if ritual.get('completing'):
+            await inter.followup.send("🔮 The ritual is already completing and can't be cancelled.", ephemeral=True)
+            return
 
         # Donations are only deducted when the ritual completes, so donors still
         # have their dragons. (Adding them back here duplicated dragons.)
@@ -1531,6 +1549,7 @@ class RaidsCog(commands.Cog):
         for gid, data in rows:
             r = json.loads(data)
             r['donors'] = {int(k): v for k, v in r['donors'].items()}  # JSON turned user ids into strings
+            r.pop('completing', None)
             ritual_active[int(gid)] = r
         if rows:
             logger.warning(f"[ritual] restored {len(rows)} active ritual(s) from DB")
