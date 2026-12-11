@@ -1383,6 +1383,15 @@ class RitualDonateView(discord.ui.View):
                                 await inter3.followup.send("🔮 The ritual is already completing!", ephemeral=True)
                                 return
                             ritual['completing'] = True
+                            # check before taking anything: a failed summon used to eat the pledged dragons
+                            _sc = await asyncio.to_thread(get_spawn_channel, gid)
+                            if not _sc or inter3.guild.get_channel(_sc) is None:
+                                ritual['completing'] = False
+                                await inter3.followup.send(
+                                    "⚠️ The ritual is full, but the raid boss can't appear: the dragon spawn channel is missing. "
+                                    "An admin has to run `/setchannel`, then donate one more dragon to finish. No dragons were taken.",
+                                    ephemeral=False)
+                                return
                             # Ritual complete! Remove all dragons NOW and spawn boss
                             # Pledges aren't reserved, so a donor may have traded/sold them
                             # since. All-or-nothing: if anyone is short, nothing is taken.
@@ -1566,6 +1575,11 @@ class RaidsCog(commands.Cog):
         await interaction.response.defer(ephemeral=False)
 
         guild_id = interaction.guild_id
+
+        _sc = await asyncio.to_thread(get_spawn_channel, guild_id)
+        if not _sc or interaction.guild.get_channel(_sc) is None:
+            await interaction.followup.send("❌ The raid boss needs a dragon spawn channel. An admin has to run `/setchannel` in the channel where dragons should spawn first.", ephemeral=True)
+            return
 
         # Map difficulty to accepted donation rarities and spawned boss rarity
         difficulty_to_rarities = {
