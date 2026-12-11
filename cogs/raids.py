@@ -1219,9 +1219,321 @@ async def spawn_raid_boss_ritual(bot, guild_id: int, channel: discord.TextChanne
     logger.info(f"Ritual raid boss spawned for guild {guild_id}: {boss_name} ({boss_rarity}) - shared pool, no tier restrictions")
 
 
+def _ritual_tables(conn):
+    conn.execute('CREATE TABLE IF NOT EXISTS ritual_state (guild_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER)')
+    conn.execute('CREATE TABLE IF NOT EXISTS ritual_log (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, '
+                 'event TEXT, dragon_type TEXT, amount INTEGER, at INTEGER)')
+
+
+async def save_ritual(gid, event, user_id=None, dragon_type=None, amount=None):
+    """Persist the guild's current ritual (row removed when none is active) and log the event.
+    Rituals used to live only in memory: every restart silently wiped them."""
+    ritual = ritual_active.get(gid)
+    data = json.dumps(ritual) if ritual else None
+    now = int(time.time())
+
+    def _txn(conn):
+        if data:
+            conn.execute('INSERT INTO ritual_state (guild_id, data, updated_at) VALUES (?, ?, ?) '
+                         'ON CONFLICT(guild_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at',
+                         (gid, data, now))
+        else:
+            conn.execute('DELETE FROM ritual_state WHERE guild_id = ?', (gid,))
+        conn.execute('INSERT INTO ritual_log (guild_id, user_id, event, dragon_type, amount, at) VALUES (?, ?, ?, ?, ?, ?)',
+                     (gid, user_id, event, dragon_type, amount, now))
+    try:
+        await database.adb_txn(_txn)
+    except Exception as e:
+        logger.error(f"[ritual] guild {gid}: failed to save ritual ({event}): {e}")
+
+
+class RitualDonateView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Donate Dragons", style=discord.ButtonStyle.primary, emoji="🐉", custom_id="ritual:donate")
+    async def donate_button(self, inter: discord.Interaction, button: discord.ui.Button):
+        await inter.response.defer(ephemeral=True)
+
+        gid = inter.guild_id
+        if gid not in ritual_active:
+            await inter.followup.send("❌ No active ritual!", ephemeral=True)
+            return
+
+        ritual = ritual_active[gid]
+        ritual_rarities = ritual['rarities']
+
+        # Get user's dragons of any accepted rarity
+        conn = get_db_connection(120.0)
+        c = conn.cursor()
+
+        c.execute('''SELECT dragon_type, count FROM user_dragons
+                     WHERE guild_id = ? AND user_id = ? AND count > 0
+                     ORDER BY dragon_type''',
+                  (gid, inter.user.id))
+        user_dragons = c.fetchall()
+        conn.close()
+
+        # Filter by accepted rarities
+        ritual_dragons = []
+        for dragon_type, count in user_dragons:
+            dragon_rarity = 'common'
+            for r, dragons in DRAGON_RARITY_TIERS.items():
+                if dragon_type in dragons:
+                    dragon_rarity = r
+                    break
+
+            if dragon_rarity in ritual_rarities:
+                ritual_dragons.append((dragon_type, count))
+
+        if not ritual_dragons:
+            rarity_str = '/'.join(ritual_rarities)
+            await inter.followup.send(f"❌ You don't have any {rarity_str} dragons!", ephemeral=True)
+            return
+
+        # Selection modal
+        class DonateSelectView(discord.ui.View):
+            def __init__(self):
+                super().__init__(timeout=60)
+                options = []
+                for dragon_type, count in ritual_dragons:
+                    dragon_data = DRAGON_TYPES[dragon_type]
+                    options.append(discord.SelectOption(
+                        label=f"{dragon_data['name']} ({count}x)",
+                        emoji=dragon_data['emoji'],
+                        value=dragon_type
+                    ))
+
+                select = discord.ui.Select(
+                    placeholder="Select dragon type to donate...",
+                    options=options[:25]
+                )
+                select.callback = self.select_dragon
+                self.add_item(select)
+
+            async def select_dragon(self, inter2: discord.Interaction):
+                await inter2.response.defer()
+                selected_values = inter2.data.get("values", [])
+                dragon_type = selected_values[0] if selected_values else None
+                if not dragon_type:
+                    await inter2.followup.send("❌ Please select a dragon type!", ephemeral=True)
+                    return
+
+                # Amount modal
+                class AmountView(discord.ui.View):
+                    def __init__(self):
+                        super().__init__(timeout=60)
+
+                    @discord.ui.button(label="1", style=discord.ButtonStyle.grey)
+                    async def amount_1(self, inter3: discord.Interaction, btn: discord.ui.Button):
+                        await self.process_donation(inter3, dragon_type, 1)
+
+                    @discord.ui.button(label="3", style=discord.ButtonStyle.grey)
+                    async def amount_3(self, inter3: discord.Interaction, btn: discord.ui.Button):
+                        await self.process_donation(inter3, dragon_type, 3)
+
+                    @discord.ui.button(label="5", style=discord.ButtonStyle.grey)
+                    async def amount_5(self, inter3: discord.Interaction, btn: discord.ui.Button):
+                        await self.process_donation(inter3, dragon_type, 5)
+
+                    @discord.ui.button(label="10", style=discord.ButtonStyle.grey)
+                    async def amount_10(self, inter3: discord.Interaction, btn: discord.ui.Button):
+                        await self.process_donation(inter3, dragon_type, 10)
+
+                    async def process_donation(self, inter3: discord.Interaction, dt: str, amount: int):
+                        await inter3.response.defer(ephemeral=True)
+
+                        if gid not in ritual_active:
+                            await inter3.followup.send("❌ Ritual cancelled!", ephemeral=True)
+                            return
+
+                        # Check user has dragons
+                        conn = get_db_connection(120.0)
+                        c = conn.cursor()
+                        c.execute('SELECT count FROM user_dragons WHERE guild_id = ? AND user_id = ? AND dragon_type = ?',
+                                  (gid, inter3.user.id, dt))
+                        result = c.fetchone()
+
+                        if not result or result[0] < amount:
+                            conn.close()
+                            await inter3.followup.send(f"❌ You don't have {amount} of that dragon!", ephemeral=True)
+                            return
+
+                        # DON'T remove dragons yet! Only store the donation promise
+                        # Dragons will be removed when ritual is complete
+                        conn.close()
+
+                        # Add to ritual (track donation WITHOUT removing dragons yet)
+                        ritual['donated'] += amount
+                        if inter3.user.id not in ritual['donors']:
+                            ritual['donors'][inter3.user.id] = {'amount': 0, 'dragons': []}
+                        ritual['donors'][inter3.user.id]['amount'] += amount
+                        ritual['donors'][inter3.user.id]['dragons'].append((dt, amount))
+                        await save_ritual(gid, 'pledge', inter3.user.id, dt, amount)
+
+                        dragon_data = DRAGON_TYPES[dt]
+
+                        # Check if ritual complete
+                        if ritual['donated'] >= ritual['required']:
+                            # Ritual complete! Remove all dragons NOW and spawn boss
+                            # Pledges aren't reserved, so a donor may have traded/sold them
+                            # since. All-or-nothing: if anyone is short, nothing is taken.
+                            def _deduct(conn, donors=ritual['donors']):
+                                short = set()
+                                for user_id, donor_info in donors.items():
+                                    for dragon_type, donation_amount in donor_info['dragons']:
+                                        cur = conn.execute('UPDATE user_dragons SET count = count - ? WHERE guild_id = ? AND user_id = ? AND dragon_type = ? AND count >= ?',
+                                                           (donation_amount, gid, user_id, dragon_type, donation_amount))
+                                        if cur.rowcount == 0:
+                                            short.add(user_id)
+                                if short:
+                                    conn.rollback()
+                                return short
+
+                            short = await database.adb_txn(_deduct)
+                            if short:
+                                for uid in short:
+                                    ritual['donated'] -= ritual['donors'].pop(uid)['amount']
+                                    await save_ritual(gid, 'pledge_removed', uid)
+                                await inter3.followup.send(
+                                    f"⚠️ {', '.join(f'<@{u}>' for u in short)} no longer own the dragons they pledged, so their pledges were removed.\n"
+                                    f"Progress: **{ritual['donated']} / {ritual['required']}** — donate again to finish the ritual.",
+                                    ephemeral=False
+                                )
+                                return
+
+                            await inter3.followup.send(
+                                f"✅ {inter3.user.mention} donated **{amount}x {dragon_data['name']}**!\n\n"
+                                f"🔮 **RITUAL COMPLETE!** All dragons collected! Summoning raid boss...",
+                                ephemeral=False
+                            )
+
+                            # Spawn raid boss BEFORE removing ritual (spawn_raid_boss_ritual needs the ritual data!)
+                            try:
+                                await spawn_raid_boss_ritual(inter3.client, inter3.guild_id, inter3.channel)
+                            except Exception as e:
+                                logger.error(f"Failed to spawn raid boss: {e}")
+                                await inter3.followup.send(f"❌ Error spawning raid boss: {e}", ephemeral=False)
+
+                            # NOW remove ritual from active
+                            del ritual_active[gid]
+                            await save_ritual(gid, 'complete', inter3.user.id, amount=ritual['donated'])
+
+                            # Also clean up raid_boss_active for this guild if needed
+                            # (spawn_raid_boss_ritual will have set it up already)
+                        else:
+                            # Update ritual embed
+                            progress = ritual['donated']
+                            required = ritual['required']
+                            progress_pct = int((progress / required) * 100)
+                            progress_bar = "█" * int(progress_pct / 10) + "░" * (10 - int(progress_pct / 10))
+
+                            updated_embed = discord.Embed(
+                                title=f"🔮 Community Ritual: {ritual['difficulty'].upper()} Boss",
+                                description=f"Unite and donate dragons to summon a powerful raid boss!\n\n"
+                                            f"📊 Progress: **{progress} / {required}** Dragons\n"
+                                            f"{progress_bar} {progress_pct}%",
+                                color=0x9B59B6
+                            )
+                            updated_embed.add_field(
+                                name="🐉 How to Participate",
+                                value="Use the **Donate Dragons** button below!",
+                                inline=False
+                            )
+                            updated_embed.add_field(
+                                name="💪 Contributors",
+                                value=f"**{len(ritual['donors'])}** players donated so far",
+                                inline=False
+                            )
+                            updated_embed.set_footer(text="Dragons will be removed when ritual is complete!")
+
+                            if ritual['message_id']:
+                                try:
+                                    msg = await inter3.channel.fetch_message(ritual['message_id'])
+                                    await msg.edit(embed=updated_embed)
+                                except:
+                                    pass
+
+                            await inter3.followup.send(
+                                f"✅ {inter3.user.mention} donated **{amount}x {dragon_data['name']}** (reserved)!\n"
+                                f"Progress: **{progress} / {required}** ({progress_pct}%)",
+                                ephemeral=False
+                            )
+
+                await inter2.followup.send("How many dragons do you want to donate?", view=AmountView(), ephemeral=True)
+
+        await inter.followup.send("Select dragon type:", view=DonateSelectView(), ephemeral=True)
+
+    @discord.ui.button(label="Cancel Ritual", style=discord.ButtonStyle.danger, emoji="❌", custom_id="ritual:cancel")
+    async def cancel_button(self, inter: discord.Interaction, button: discord.ui.Button):
+        await inter.response.defer(ephemeral=True)
+
+        gid = inter.guild_id
+        if gid not in ritual_active:
+            await inter.followup.send("❌ No active ritual!", ephemeral=True)
+            return
+
+        ritual = ritual_active[gid]
+
+        # Donations are only deducted when the ritual completes, so donors still
+        # have their dragons. (Adding them back here duplicated dragons.)
+        if ritual['donors']:
+            returned_users = [f"<@{user_id}>" for user_id in ritual['donors']]
+
+            cancelled_embed = discord.Embed(
+                title="❌ Ritual Cancelled",
+                description=f"The {ritual['boss_rarity'].upper()} ritual has been cancelled.\n\n"
+                            f"🐉 No dragons were taken: all {ritual['donated']} pledged dragons stay with their owners.",
+                color=discord.Color.red()
+            )
+            cancelled_embed.add_field(
+                name="Pledges released for:",
+                value=", ".join(returned_users[:10]) + ("..." if len(returned_users) > 10 else ""),
+                inline=False
+            )
+
+            await inter.followup.send(embed=cancelled_embed, ephemeral=False)
+
+        # Remove ritual
+        del ritual_active[gid]
+        await save_ritual(gid, 'cancel', inter.user.id, amount=ritual['donated'])
+
+        # Edit/remove ritual message
+        try:
+            if ritual['message_id']:
+                msg = await inter.channel.fetch_message(ritual['message_id'])
+                cancelled_main = discord.Embed(
+                    title="❌ Ritual Cancelled",
+                    description=f"This ritual has been cancelled and removed.",
+                    color=discord.Color.red()
+                )
+                await msg.edit(embed=cancelled_main, view=None)
+        except:
+            pass
+
+
 class RaidsCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+
+    async def cog_load(self):
+        # panel buttons have fixed custom_ids, so one registered view serves every guild after a restart
+        self.bot.add_view(RitualDonateView())
+
+        def _load(conn):
+            _ritual_tables(conn)
+            return conn.execute('SELECT guild_id, data FROM ritual_state').fetchall()
+        try:
+            rows = await database.adb_txn(_load)
+        except Exception as e:
+            logger.error(f"[ritual] restore failed: {e}")
+            return
+        for gid, data in rows:
+            r = json.loads(data)
+            r['donors'] = {int(k): v for k, v in r['donors'].items()}  # JSON turned user ids into strings
+            ritual_active[int(gid)] = r
+        if rows:
+            logger.warning(f"[ritual] restored {len(rows)} active ritual(s) from DB")
 
     @app_commands.command(name="ritual", description="Start a community ritual to summon a raid boss")
     @app_commands.describe(difficulty="Choose the boss difficulty: easy, normal, or hard")
@@ -1271,6 +1583,7 @@ class RaidsCog(commands.Cog):
                 # donations are only deducted on completion, so nothing to refund
                 ritual_active.pop(guild_id, None)
                 logger.warning(f"[ritual] guild {guild_id}: dropped stale ritual (panel message gone)")
+                await save_ritual(guild_id, 'stale_drop', interaction.user.id, amount=ritual['donated'])
 
         # Check if ritual already active
         if guild_id in ritual_active:
@@ -1365,272 +1678,12 @@ class RaidsCog(commands.Cog):
         )
         ritual_embed.set_footer(text="Every dragon counts! Work together to summon the boss.")
 
-        bot_ref = self.bot
-
         # Create donate button view
-        class RitualDonateView(discord.ui.View):
-            def __init__(self):
-                super().__init__(timeout=None)
-
-            @discord.ui.button(label="Donate Dragons", style=discord.ButtonStyle.primary, emoji="🐉")
-            async def donate_button(self, inter: discord.Interaction, button: discord.ui.Button):
-                await inter.response.defer(ephemeral=True)
-
-                gid = inter.guild_id
-                if gid not in ritual_active:
-                    await inter.followup.send("❌ No active ritual!", ephemeral=True)
-                    return
-
-                ritual = ritual_active[gid]
-                ritual_rarities = ritual['rarities']
-
-                # Get user's dragons of any accepted rarity
-                conn = get_db_connection(120.0)
-                c = conn.cursor()
-
-                c.execute('''SELECT dragon_type, count FROM user_dragons
-                             WHERE guild_id = ? AND user_id = ? AND count > 0
-                             ORDER BY dragon_type''',
-                          (gid, inter.user.id))
-                user_dragons = c.fetchall()
-                conn.close()
-
-                # Filter by accepted rarities
-                ritual_dragons = []
-                for dragon_type, count in user_dragons:
-                    dragon_rarity = 'common'
-                    for r, dragons in DRAGON_RARITY_TIERS.items():
-                        if dragon_type in dragons:
-                            dragon_rarity = r
-                            break
-
-                    if dragon_rarity in ritual_rarities:
-                        ritual_dragons.append((dragon_type, count))
-
-                if not ritual_dragons:
-                    rarity_str = '/'.join(ritual_rarities)
-                    await inter.followup.send(f"❌ You don't have any {rarity_str} dragons!", ephemeral=True)
-                    return
-
-                # Selection modal
-                class DonateSelectView(discord.ui.View):
-                    def __init__(self):
-                        super().__init__(timeout=60)
-                        options = []
-                        for dragon_type, count in ritual_dragons:
-                            dragon_data = DRAGON_TYPES[dragon_type]
-                            options.append(discord.SelectOption(
-                                label=f"{dragon_data['name']} ({count}x)",
-                                emoji=dragon_data['emoji'],
-                                value=dragon_type
-                            ))
-
-                        select = discord.ui.Select(
-                            placeholder="Select dragon type to donate...",
-                            options=options[:25]
-                        )
-                        select.callback = self.select_dragon
-                        self.add_item(select)
-
-                    async def select_dragon(self, inter2: discord.Interaction):
-                        await inter2.response.defer()
-                        selected_values = inter2.data.get("values", [])
-                        dragon_type = selected_values[0] if selected_values else None
-                        if not dragon_type:
-                            await inter2.followup.send("❌ Please select a dragon type!", ephemeral=True)
-                            return
-
-                        # Amount modal
-                        class AmountView(discord.ui.View):
-                            def __init__(self):
-                                super().__init__(timeout=60)
-
-                            @discord.ui.button(label="1", style=discord.ButtonStyle.grey)
-                            async def amount_1(self, inter3: discord.Interaction, btn: discord.ui.Button):
-                                await self.process_donation(inter3, dragon_type, 1)
-
-                            @discord.ui.button(label="3", style=discord.ButtonStyle.grey)
-                            async def amount_3(self, inter3: discord.Interaction, btn: discord.ui.Button):
-                                await self.process_donation(inter3, dragon_type, 3)
-
-                            @discord.ui.button(label="5", style=discord.ButtonStyle.grey)
-                            async def amount_5(self, inter3: discord.Interaction, btn: discord.ui.Button):
-                                await self.process_donation(inter3, dragon_type, 5)
-
-                            @discord.ui.button(label="10", style=discord.ButtonStyle.grey)
-                            async def amount_10(self, inter3: discord.Interaction, btn: discord.ui.Button):
-                                await self.process_donation(inter3, dragon_type, 10)
-
-                            async def process_donation(self, inter3: discord.Interaction, dt: str, amount: int):
-                                await inter3.response.defer(ephemeral=True)
-
-                                if gid not in ritual_active:
-                                    await inter3.followup.send("❌ Ritual cancelled!", ephemeral=True)
-                                    return
-
-                                # Check user has dragons
-                                conn = get_db_connection(120.0)
-                                c = conn.cursor()
-                                c.execute('SELECT count FROM user_dragons WHERE guild_id = ? AND user_id = ? AND dragon_type = ?',
-                                          (gid, inter3.user.id, dt))
-                                result = c.fetchone()
-
-                                if not result or result[0] < amount:
-                                    conn.close()
-                                    await inter3.followup.send(f"❌ You don't have {amount} of that dragon!", ephemeral=True)
-                                    return
-
-                                # DON'T remove dragons yet! Only store the donation promise
-                                # Dragons will be removed when ritual is complete
-                                conn.close()
-
-                                # Add to ritual (track donation WITHOUT removing dragons yet)
-                                ritual['donated'] += amount
-                                if inter3.user.id not in ritual['donors']:
-                                    ritual['donors'][inter3.user.id] = {'amount': 0, 'dragons': []}
-                                ritual['donors'][inter3.user.id]['amount'] += amount
-                                ritual['donors'][inter3.user.id]['dragons'].append((dt, amount))
-
-                                dragon_data = DRAGON_TYPES[dt]
-
-                                # Check if ritual complete
-                                if ritual['donated'] >= ritual['required']:
-                                    # Ritual complete! Remove all dragons NOW and spawn boss
-                                    # Pledges aren't reserved, so a donor may have traded/sold them
-                                    # since. All-or-nothing: if anyone is short, nothing is taken.
-                                    def _deduct(conn, donors=ritual['donors']):
-                                        short = set()
-                                        for user_id, donor_info in donors.items():
-                                            for dragon_type, donation_amount in donor_info['dragons']:
-                                                cur = conn.execute('UPDATE user_dragons SET count = count - ? WHERE guild_id = ? AND user_id = ? AND dragon_type = ? AND count >= ?',
-                                                                   (donation_amount, gid, user_id, dragon_type, donation_amount))
-                                                if cur.rowcount == 0:
-                                                    short.add(user_id)
-                                        if short:
-                                            conn.rollback()
-                                        return short
-
-                                    short = await database.adb_txn(_deduct)
-                                    if short:
-                                        for uid in short:
-                                            ritual['donated'] -= ritual['donors'].pop(uid)['amount']
-                                        await inter3.followup.send(
-                                            f"⚠️ {', '.join(f'<@{u}>' for u in short)} no longer own the dragons they pledged, so their pledges were removed.\n"
-                                            f"Progress: **{ritual['donated']} / {ritual['required']}** — donate again to finish the ritual.",
-                                            ephemeral=False
-                                        )
-                                        return
-
-                                    await inter3.followup.send(
-                                        f"✅ {inter3.user.mention} donated **{amount}x {dragon_data['name']}**!\n\n"
-                                        f"🔮 **RITUAL COMPLETE!** All dragons collected! Summoning raid boss...",
-                                        ephemeral=False
-                                    )
-
-                                    # Spawn raid boss BEFORE removing ritual (spawn_raid_boss_ritual needs the ritual data!)
-                                    try:
-                                        await spawn_raid_boss_ritual(bot_ref, inter3.guild_id, inter3.channel)
-                                    except Exception as e:
-                                        logger.error(f"Failed to spawn raid boss: {e}")
-                                        await inter3.followup.send(f"❌ Error spawning raid boss: {e}", ephemeral=False)
-
-                                    # NOW remove ritual from active
-                                    del ritual_active[gid]
-
-                                    # Also clean up raid_boss_active for this guild if needed
-                                    # (spawn_raid_boss_ritual will have set it up already)
-                                else:
-                                    # Update ritual embed
-                                    progress = ritual['donated']
-                                    required = ritual['required']
-                                    progress_pct = int((progress / required) * 100)
-                                    progress_bar = "█" * int(progress_pct / 10) + "░" * (10 - int(progress_pct / 10))
-
-                                    updated_embed = discord.Embed(
-                                        title=f"🔮 Community Ritual: {ritual['difficulty'].upper()} Boss",
-                                        description=f"Unite and donate dragons to summon a powerful raid boss!\n\n"
-                                                    f"📊 Progress: **{progress} / {required}** Dragons\n"
-                                                    f"{progress_bar} {progress_pct}%",
-                                        color=0x9B59B6
-                                    )
-                                    updated_embed.add_field(
-                                        name="🐉 How to Participate",
-                                        value="Use the **Donate Dragons** button below!",
-                                        inline=False
-                                    )
-                                    updated_embed.add_field(
-                                        name="💪 Contributors",
-                                        value=f"**{len(ritual['donors'])}** players donated so far",
-                                        inline=False
-                                    )
-                                    updated_embed.set_footer(text="Dragons will be removed when ritual is complete!")
-
-                                    if ritual['message_id']:
-                                        try:
-                                            msg = await inter3.channel.fetch_message(ritual['message_id'])
-                                            await msg.edit(embed=updated_embed)
-                                        except:
-                                            pass
-
-                                    await inter3.followup.send(
-                                        f"✅ {inter3.user.mention} donated **{amount}x {dragon_data['name']}** (reserved)!\n"
-                                        f"Progress: **{progress} / {required}** ({progress_pct}%)",
-                                        ephemeral=False
-                                    )
-
-                        await inter2.followup.send("How many dragons do you want to donate?", view=AmountView(), ephemeral=True)
-
-                await inter.followup.send("Select dragon type:", view=DonateSelectView(), ephemeral=True)
-
-            @discord.ui.button(label="Cancel Ritual", style=discord.ButtonStyle.danger, emoji="❌")
-            async def cancel_button(self, inter: discord.Interaction, button: discord.ui.Button):
-                await inter.response.defer(ephemeral=True)
-
-                gid = inter.guild_id
-                if gid not in ritual_active:
-                    await inter.followup.send("❌ No active ritual!", ephemeral=True)
-                    return
-
-                ritual = ritual_active[gid]
-
-                # Donations are only deducted when the ritual completes, so donors still
-                # have their dragons. (Adding them back here duplicated dragons.)
-                if ritual['donors']:
-                    returned_users = [f"<@{user_id}>" for user_id in ritual['donors']]
-
-                    cancelled_embed = discord.Embed(
-                        title="❌ Ritual Cancelled",
-                        description=f"The {ritual['boss_rarity'].upper()} ritual has been cancelled.\n\n"
-                                    f"🐉 No dragons were taken: all {ritual['donated']} pledged dragons stay with their owners.",
-                        color=discord.Color.red()
-                    )
-                    cancelled_embed.add_field(
-                        name="Pledges released for:",
-                        value=", ".join(returned_users[:10]) + ("..." if len(returned_users) > 10 else ""),
-                        inline=False
-                    )
-
-                    await inter.followup.send(embed=cancelled_embed, ephemeral=False)
-
-                # Remove ritual
-                del ritual_active[gid]
-
-                # Edit/remove ritual message
-                try:
-                    if ritual['message_id']:
-                        msg = await inter.channel.fetch_message(ritual['message_id'])
-                        cancelled_main = discord.Embed(
-                            title="❌ Ritual Cancelled",
-                            description=f"This ritual has been cancelled and removed.",
-                            color=discord.Color.red()
-                        )
-                        await msg.edit(embed=cancelled_main, view=None)
-                except:
-                    pass
-
         # Send the ritual embed with buttons
         ritual_msg = await interaction.followup.send(embed=ritual_embed, view=RitualDonateView())
         new_ritual['message_id'] = ritual_msg.id  # same object even if the guild's ritual was replaced meanwhile
+        if ritual_active.get(guild_id) is new_ritual:
+            await save_ritual(guild_id, 'start', interaction.user.id, amount=new_ritual['required'])
 
     @app_commands.command(name="raidstatus", description="View the current raid boss and attack it!")
     async def raidstatus(self, interaction: discord.Interaction):
