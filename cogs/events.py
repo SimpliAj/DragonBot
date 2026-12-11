@@ -1090,17 +1090,13 @@ class EventsCog(commands.Cog):
         except:
             pass
 
+        # details stay in the log + error webhook; users only get a short notice
+        _msg = "❌ Something went wrong. Please try again in a moment."
         try:
             if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    f"❌ **Error occurred!** Check logs for details.\n```{str(error)[:200]}```",
-                    ephemeral=False
-                )
+                await interaction.response.send_message(_msg, ephemeral=True)
             else:
-                await interaction.followup.send(
-                    f"❌ **Error occurred!** Check logs for details.\n```{str(error)[:200]}```",
-                    ephemeral=False
-                )
+                await interaction.followup.send(_msg, ephemeral=True)
         except Exception as e:
             logger.error(f"Failed to send error message to user: {e}")
 

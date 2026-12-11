@@ -66,6 +66,7 @@ class DragonpassCog(commands.Cog):
             conn.commit()
             quests_active = quests_json
 
+        conn.commit()
         conn.close()
 
         quests_check = ast.literal_eval(quests_active) if quests_active else []

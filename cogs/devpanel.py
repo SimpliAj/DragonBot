@@ -79,11 +79,11 @@ class _FakeChannel:
                 # in this codebase attaches a view to its reply), so this
                 # kwarg has been unconditionally broken this whole time.
                 if view is not None:
-                    await self._interaction.followup.send(embed=embed, view=view, ephemeral=True)
+                    return await self._interaction.followup.send(embed=embed, view=view, ephemeral=True)
                 else:
-                    await self._interaction.followup.send(embed=embed, ephemeral=True)
+                    return await self._interaction.followup.send(embed=embed, ephemeral=True)
             elif content:
-                await self._interaction.followup.send(str(content), ephemeral=True)
+                return await self._interaction.followup.send(str(content), ephemeral=True)
         except Exception as e:
             logger.error(f"_FakeChannel.send failed (command reply lost): {e}", exc_info=True)
             try:

@@ -2171,6 +2171,12 @@ class TasksCog(commands.Cog):
                 dms_to_send.append((user_id, embed, guild_id))
 
             except Exception as e:
+                # drop this adventure's half-done writes; otherwise the next
+                # adventure's commit would persist them (and the lock stays held)
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
                 logger.error(f"Adventure processing error for adventure_id {adventure_id}: {e}", exc_info=True)
                 print(f"Adventure processing error: {e}")
 

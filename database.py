@@ -4,7 +4,10 @@ Extracted verbatim from bot.py (lines 979-1873).
 """
 
 import sqlite3
+import threading
 import time
+import traceback
+import weakref
 import json
 import asyncio
 import logging
@@ -25,12 +28,73 @@ logger = logging.getLogger(__name__)
 
 
 # ==================== DATABASE CONNECTION ====================
+# Lock-holder guard. sqlite has one writer: a connection that sits in an open
+# write transaction (exception before commit, or an `await` between write and
+# commit) blocks every other writer, and sync callers on the event loop then
+# freeze the bot in busy-waits (2026-12-09: 4h storm). No legit transaction here
+# runs anywhere near LOCK_HOLD_LIMIT, so: log who opened it and roll it back.
+# Weak refs only -- tracking must never keep a connection alive.
+LOCK_HOLD_LIMIT = 15.0
+_tracked = {}  # id -> [weakref, opener stack, first seen in txn (monotonic) or None]
+_tracked_mu = threading.Lock()
+
+
+def _lock_guard():
+    while True:
+        time.sleep(3)
+        now = time.monotonic()
+        with _tracked_mu:
+            items = list(_tracked.items())
+        for key, entry in items:
+            conn = entry[0]()
+            if conn is None:
+                with _tracked_mu:
+                    _tracked.pop(key, None)
+                continue
+            try:
+                in_txn = conn.in_transaction
+            except sqlite3.ProgrammingError:  # closed
+                with _tracked_mu:
+                    _tracked.pop(key, None)
+                continue
+            if not in_txn:
+                entry[2] = None
+                continue
+            if entry[2] is None:
+                entry[2] = now
+                continue
+            held = now - entry[2]
+            if held < LOCK_HOLD_LIMIT:
+                continue
+            logger.error(f"[db-guard] rolling back transaction held {held:.0f}s (blocks all writers). Opened at:\n{entry[1]}")
+            try:
+                conn.interrupt()
+                conn.rollback()
+            except Exception as e:
+                logger.error(f"[db-guard] rollback failed ({e}), closing connection")
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            entry[2] = None
+
+
+threading.Thread(target=_lock_guard, name='db-lock-guard', daemon=True).start()
+
+
+class _Conn(sqlite3.Connection):
+    """Plain Connection; the subclass exists only because the C type has no weakref slot."""
+
+
 def get_db_connection(timeout: float = DB_TIMEOUT_SHORT):
     """Get a database connection with WAL mode and busy timeout."""
-    conn = sqlite3.connect(DB_PATH, timeout=timeout, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, timeout=timeout, check_same_thread=False, factory=_Conn)
     conn.execute('PRAGMA journal_mode=WAL')
     conn.execute('PRAGMA synchronous=NORMAL')
     conn.execute(f'PRAGMA busy_timeout={DB_BUSY_TIMEOUT}')
+    stack = ''.join(traceback.format_stack(limit=6)[:-1])
+    with _tracked_mu:
+        _tracked[id(conn)] = [weakref.ref(conn), stack, None]
     return conn
 
 
