@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 # write transaction (exception before commit, or an `await` between write and
 # commit) blocks every other writer, and sync callers on the event loop then
 # freeze the bot in busy-waits (2026-12-09: 4h storm). No legit transaction here
-# runs anywhere near LOCK_HOLD_LIMIT, so: log who opened it and roll it back.
+# runs anywhere near LOCK_HOLD_LIMIT, so: log who opened it and close it.
 # Weak refs only -- tracking must never keep a connection alive.
 LOCK_HOLD_LIMIT = 15.0
 _tracked = {}  # id -> [weakref, opener stack, first seen in txn (monotonic) or None]
@@ -66,17 +66,16 @@ def _lock_guard():
             held = now - entry[2]
             if held < LOCK_HOLD_LIMIT:
                 continue
-            logger.error(f"[db-guard] rolling back transaction held {held:.0f}s (blocks all writers). Opened at:\n{entry[1]}")
+            # close, not rollback: the owner's next execute/commit then raises, so its
+            # whole unit of work fails instead of committing a half-rolled-back txn
+            logger.error(f"[db-guard] closing connection, transaction held {held:.0f}s (blocks all writers). Opened at:\n{entry[1]}")
             try:
                 conn.interrupt()
-                conn.rollback()
+                conn.close()
             except Exception as e:
-                logger.error(f"[db-guard] rollback failed ({e}), closing connection")
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-            entry[2] = None
+                logger.error(f"[db-guard] close failed: {e}")
+            with _tracked_mu:
+                _tracked.pop(key, None)
 
 
 threading.Thread(target=_lock_guard, name='db-lock-guard', daemon=True).start()

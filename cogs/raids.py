@@ -1250,6 +1250,28 @@ class RaidsCog(commands.Cog):
         rarities = difficulty_to_rarities.get(difficulty, ['common'])
         boss_rarity = difficulty_to_boss_rarity.get(difficulty, 'rare')
 
+        # A ritual whose panel message is gone (deleted, or the send failed) can't be
+        # donated to or cancelled anymore -- drop it instead of
+        # blocking /ritual for the guild until the next restart.
+        if guild_id in ritual_active:
+            ritual = ritual_active[guild_id]
+            stale = False
+            if ritual.get('message_id') is None:
+                stale = time.time() - ritual.get('started_at', 0) > 60
+            else:
+                channel = self.bot.get_channel(ritual.get('channel_id') or interaction.channel_id)
+                try:
+                    if channel is not None:
+                        await channel.fetch_message(ritual['message_id'])
+                except discord.NotFound:
+                    stale = True
+                except discord.HTTPException:
+                    pass
+            if stale:
+                # donations are only deducted on completion, so nothing to refund
+                ritual_active.pop(guild_id, None)
+                logger.warning(f"[ritual] guild {guild_id}: dropped stale ritual (panel message gone)")
+
         # Check if ritual already active
         if guild_id in ritual_active:
             ritual = ritual_active[guild_id]
@@ -1317,7 +1339,9 @@ class RaidsCog(commands.Cog):
             'donated': 0,
             'required': required,
             'donors': {},
-            'message_id': None
+            'message_id': None,
+            'channel_id': interaction.channel_id,
+            'started_at': time.time(),
         }
 
         rarity_display = '/'.join(r.capitalize() for r in rarities)
@@ -1478,7 +1502,7 @@ class RaidsCog(commands.Cog):
                                     # Remove all donated dragons from all users
                                     for user_id, donor_info in ritual['donors'].items():
                                         for dragon_type, donation_amount in donor_info['dragons']:
-                                            c.execute('UPDATE user_dragons SET count = count - ? WHERE guild_id = ? AND user_id = ? AND dragon_type = ?',
+                                            c.execute('UPDATE user_dragons SET count = MAX(count - ?, 0) WHERE guild_id = ? AND user_id = ? AND dragon_type = ?',
                                                       (donation_amount, gid, user_id, dragon_type))
 
                                     conn.commit()
@@ -1556,29 +1580,19 @@ class RaidsCog(commands.Cog):
 
                 ritual = ritual_active[gid]
 
-                # Return dragons to all donors
+                # Donations are only deducted when the ritual completes, so donors still
+                # have their dragons. (Adding them back here duplicated dragons.)
                 if ritual['donors']:
-                    conn = get_db_connection(120.0)
-                    c = conn.cursor()
-
-                    returned_users = []
-                    for user_id, donor_info in ritual['donors'].items():
-                        for dragon_type, donation_amount in donor_info['dragons']:
-                            c.execute('UPDATE user_dragons SET count = count + ? WHERE guild_id = ? AND user_id = ? AND dragon_type = ?',
-                                      (donation_amount, gid, user_id, dragon_type))
-                        returned_users.append(f"<@{user_id}>")
-
-                    conn.commit()
-                    conn.close()
+                    returned_users = [f"<@{user_id}>" for user_id in ritual['donors']]
 
                     cancelled_embed = discord.Embed(
                         title="❌ Ritual Cancelled",
                         description=f"The {ritual['boss_rarity'].upper()} ritual has been cancelled.\n\n"
-                                    f"🐉 All {ritual['donated']} donated dragons have been returned to their owners.",
+                                    f"🐉 No dragons were taken: all {ritual['donated']} pledged dragons stay with their owners.",
                         color=discord.Color.red()
                     )
                     cancelled_embed.add_field(
-                        name="Returned to:",
+                        name="Pledges released for:",
                         value=", ".join(returned_users[:10]) + ("..." if len(returned_users) > 10 else ""),
                         inline=False
                     )
