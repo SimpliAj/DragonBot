@@ -1061,20 +1061,20 @@ class DragonsCog(commands.Cog):
         # Get latency
         latency = round(self.bot.latency * 1000)
 
-        # Count total dragons in database
-        conn = get_db_connection()
-        c = conn.cursor()
+        def _stats():
+            conn = get_db_connection()
+            try:
+                c = conn.cursor()
+                players = c.execute('SELECT COUNT(DISTINCT user_id) FROM users').fetchone()[0]
+                active = c.execute('SELECT COUNT(DISTINCT user_id) FROM dragon_catch_log WHERE caught_at > ?',
+                                   (int(time.time()) - 30 * 86400,)).fetchone()[0]
+                owned = c.execute('SELECT COALESCE(SUM(count), 0) FROM user_dragons WHERE count > 0').fetchone()[0]
+                alphas = c.execute('SELECT COUNT(*) FROM alpha_dragons').fetchone()[0]
+                return players, active, owned, alphas
+            finally:
+                conn.close()
 
-        c.execute('SELECT COUNT(DISTINCT guild_id || user_id) FROM users')
-        unique_users = c.fetchone()[0]
-
-        c.execute('SELECT SUM(count) FROM user_dragons')
-        total_dragons_caught = c.fetchone()[0] or 0
-
-        c.execute('SELECT COUNT(*) FROM alpha_dragons')
-        total_alphas = c.fetchone()[0]
-
-        conn.close()
+        unique_players, active_players, dragons_owned, total_alphas = await asyncio.to_thread(_stats)
 
         embed = discord.Embed(
             title="🐉 Dragon Bot Information",
@@ -1085,18 +1085,19 @@ class DragonsCog(commands.Cog):
         embed.add_field(
             name="📊 Bot Statistics",
             value=f"🌐 **Servers:** {total_servers}\n"
-                  f"👥 **Total Users:** {total_users:,}\n"
-                  f"🎮 **Active Players:** {unique_users:,}\n"
+                  f"👥 **Server Members:** {total_users:,}\n"
+                  f"🎮 **Players:** {unique_players:,}\n"
+                  f"🔥 **Active (30 days):** {active_players:,}\n"
                   f"📡 **Ping:** {latency}ms",
             inline=True
         )
 
         embed.add_field(
             name="🐉 Game Statistics",
-            value=f"🎯 **Dragons Caught:** {total_dragons_caught:,}\n"
+            value=f"🐲 **Dragons Owned:** {dragons_owned:,}\n"
                   f"✨ **Alpha Dragons:** {total_alphas}\n"
-                  f"🗂️ **Dragon Types:** 22\n"
-                  f"🎁 **Pack Types:** 8",
+                  f"🗂️ **Dragon Types:** {len(DRAGON_TYPES)}\n"
+                  f"🎁 **Pack Types:** {len(PACK_TYPES)}",
             inline=True
         )
 
