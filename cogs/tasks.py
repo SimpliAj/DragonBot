@@ -1200,7 +1200,7 @@ class TasksCog(commands.Cog):
                         'items': [], 'message_id': None,
                         'spawns_today': int(cnt or 0), 'last_spawn_day': int(day or 0),
                     })
-                logger.error(f"[BlackMarket] restored cooldown state for {len(black_market_active)} guild(s) from DB")
+                logger.warning(f"[BlackMarket] restored cooldown state for {len(black_market_active)} guild(s) from DB")
             except Exception as e:
                 logger.error(f"[BlackMarket] state restore failed: {e}", exc_info=True)
 
@@ -1290,7 +1290,7 @@ class TasksCog(commands.Cog):
                 'spawns_today': prev_count + 1,
                 'last_spawn_day': today_day,
             }
-            logger.error(f"[BlackMarket] SPAWN guild={guild_id} at={time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(current_time))}Z end={end_time} spawns_today={prev_count + 1}")
+            logger.warning(f"[BlackMarket] SPAWN guild={guild_id} at={time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(current_time))}Z end={end_time} spawns_today={prev_count + 1}")
             try:
                 def _save_bm(gid=guild_id, e=end_time, n=prev_count + 1, d=today_day):
                     conn = get_db_connection()

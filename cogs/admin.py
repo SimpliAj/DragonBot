@@ -547,7 +547,7 @@ async def handle_dev_command(message, command, args):
             'is_dragon': False
         })
 
-        logger.error(f"[BlackMarket] manual black market spawn guild={guild_id} user={getattr(getattr(message, 'author', None), 'id', '?')}")
+        logger.warning(f"[BlackMarket] manual black market spawn guild={guild_id} user={getattr(getattr(message, 'author', None), 'id', '?')}")
         end_time = current_time + BLACK_MARKET_DURATION
         black_market_active[guild_id] = {
             'end_time': end_time,
