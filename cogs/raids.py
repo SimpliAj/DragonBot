@@ -1332,7 +1332,7 @@ class RaidsCog(commands.Cog):
             required = 4
 
         # Initialize ritual
-        ritual_active[guild_id] = {
+        new_ritual = ritual_active[guild_id] = {
             'difficulty': difficulty,
             'rarities': rarities,
             'boss_rarity': boss_rarity,
@@ -1496,17 +1496,30 @@ class RaidsCog(commands.Cog):
                                 # Check if ritual complete
                                 if ritual['donated'] >= ritual['required']:
                                     # Ritual complete! Remove all dragons NOW and spawn boss
-                                    conn = get_db_connection(120.0)
-                                    c = conn.cursor()
+                                    # Pledges aren't reserved, so a donor may have traded/sold them
+                                    # since. All-or-nothing: if anyone is short, nothing is taken.
+                                    def _deduct(conn, donors=ritual['donors']):
+                                        short = set()
+                                        for user_id, donor_info in donors.items():
+                                            for dragon_type, donation_amount in donor_info['dragons']:
+                                                cur = conn.execute('UPDATE user_dragons SET count = count - ? WHERE guild_id = ? AND user_id = ? AND dragon_type = ? AND count >= ?',
+                                                                   (donation_amount, gid, user_id, dragon_type, donation_amount))
+                                                if cur.rowcount == 0:
+                                                    short.add(user_id)
+                                        if short:
+                                            conn.rollback()
+                                        return short
 
-                                    # Remove all donated dragons from all users
-                                    for user_id, donor_info in ritual['donors'].items():
-                                        for dragon_type, donation_amount in donor_info['dragons']:
-                                            c.execute('UPDATE user_dragons SET count = MAX(count - ?, 0) WHERE guild_id = ? AND user_id = ? AND dragon_type = ?',
-                                                      (donation_amount, gid, user_id, dragon_type))
-
-                                    conn.commit()
-                                    conn.close()
+                                    short = await database.adb_txn(_deduct)
+                                    if short:
+                                        for uid in short:
+                                            ritual['donated'] -= ritual['donors'].pop(uid)['amount']
+                                        await inter3.followup.send(
+                                            f"⚠️ {', '.join(f'<@{u}>' for u in short)} no longer own the dragons they pledged, so their pledges were removed.\n"
+                                            f"Progress: **{ritual['donated']} / {ritual['required']}** — donate again to finish the ritual.",
+                                            ephemeral=False
+                                        )
+                                        return
 
                                     await inter3.followup.send(
                                         f"✅ {inter3.user.mention} donated **{amount}x {dragon_data['name']}**!\n\n"
@@ -1617,7 +1630,7 @@ class RaidsCog(commands.Cog):
 
         # Send the ritual embed with buttons
         ritual_msg = await interaction.followup.send(embed=ritual_embed, view=RitualDonateView())
-        ritual_active[guild_id]['message_id'] = ritual_msg.id
+        new_ritual['message_id'] = ritual_msg.id  # same object even if the guild's ritual was replaced meanwhile
 
     @app_commands.command(name="raidstatus", description="View the current raid boss and attack it!")
     async def raidstatus(self, interaction: discord.Interaction):
